@@ -1,0 +1,17 @@
+dataset,n_items,pipeline,primes_found,fp_or_fn,ns_per_item,mul_mods_per_item,veto_mr2,veto_stage2,veto_rest
+spsp2_all<=1e7+famous,169,MR_Det7,0,0,490.43,66.06,0,159,10
+spsp2_all<=1e7+famous,169,MR2_MR3_Det7,0,0,523.65,68.44,0,156,13
+spsp2_all<=1e7+famous,169,MR2_Euler3_Det7,0,0,539.72,70.50,0,144,25
+spsp2_all<=1e7+famous,169,BPSW_StrongLucas,0,0,729.05,103.14,0,169,0
+carmichael_set,161,MR_Det7,0,0,506.07,61.91,143,16,2
+carmichael_set,161,MR2_MR3_Det7,0,0,505.36,61.43,143,17,1
+carmichael_set,161,MR2_Euler3_Det7,0,0,544.43,67.81,143,1,17
+carmichael_set,161,BPSW_StrongLucas,0,0,527.72,70.08,143,18,0
+primes_1e12_10k,10000,MR_Det7,10000,0,3363.41,406.85,0,0,0
+primes_1e12_10k,10000,MR2_MR3_Det7,10000,0,3645.71,464.99,0,0,0
+primes_1e12_10k,10000,MR2_Euler3_Det7,10000,0,3671.40,465.32,0,0,0
+primes_1e12_10k,10000,BPSW_StrongLucas,10000,0,1378.03,207.21,0,0,0
+natural_wheel_1e12_100k,100000,MR_Det7,17489,0,955.52,119.69,82511,0,0
+natural_wheel_1e12_100k,100000,MR2_MR3_Det7,17489,0,1036.11,129.88,82511,0,0
+natural_wheel_1e12_100k,100000,MR2_Euler3_Det7,17489,0,1009.04,129.94,82511,0,0
+natural_wheel_1e12_100k,100000,BPSW_StrongLucas,17489,0,617.27,84.67,82511,0,0

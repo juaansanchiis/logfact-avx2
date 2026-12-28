@@ -1,0 +1,21 @@
+# Build outputs & binaries
+build/
+*.exe
+*.out
+*.o
+*.obj
+*.pdb
+*.ilk
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+
+# IDE / OS junk
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
