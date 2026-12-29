@@ -12,20 +12,27 @@ Measured on Intel Core i7-14700HX (Windows 11, MSYS2 UCRT64 `g++ 16.2.0`, `-O3 -
 
 ```text
 lib/
-  logfact_avx2.hpp              # Header-only library (AVX2/FMA + scalar fallback)
+  logfact_avx2.hpp              # Header-only: ln(n!), log_binom, log_beta, log_poisson, log_hypergeom, log_negbinom, log_betabinom
+  special_avx2.hpp              # Header-only: digamma, erfcx, log_ndtr (overflow/underflow-free AVX2)
 tests/
-  test_logfact_avx2.cpp         # Regression suite vs std::lgamma
+  test_logfact_avx2.cpp         # Regression suite vs std::lgamma & long double (15/15 PASS)
+  test_special_avx2.cpp         # Regression suite for digamma, erfcx, log_ndtr (6/6 PASS)
 src/
-  bench_logfact_suite.cpp       # Branch A benchmark suite (all methods & ranges)
-  bench_stat_primitives.cpp     # Fused log_binom / log_poisson_pmf / log_beta benchmark (L1 -> DRAM)
+  bench_logfact_suite.cpp       # Branch A benchmark suite
+  bench_stat_primitives.cpp     # log_binom / log_poisson_pmf / log_beta (L1 -> DRAM)
+  bench_linea1_discrete.cpp     # log_hypergeom / log_negbinom / log_betabinom (L1 -> DRAM)
+  bench_linea2_special.cpp      # digamma / erfcx / log_ndtr vs Boost.Math & std::erfc
   exp_frontier_batch_cache.cpp  # L1 -> L2 -> L3 -> DRAM & batch-size frontier benchmark
 benchmarks/
-  rama_a_logfact.csv            # Full Branch A results
-  stat_primitives_avx2.csv      # Fused statistical primitives benchmark (L1/L2, L3, DRAM)
+  rama_a_logfact.csv            # Branch A results
+  stat_primitives_avx2.csv      # log_binom / log_beta / log_poisson_pmf
+  linea1_discrete_avx2.csv      # log_hypergeom / log_negbinom / log_betabinom
+  linea2_special_avx2.csv       # digamma / erfcx / log_ndtr
   exp_frontier_batch_cache.csv  # L1 -> DRAM sweep results
-  test_logfact_avx2.txt         # Regression test log (14/14 PASS)
+  test_logfact_avx2.txt         # Regression log (15/15 PASS)
+  test_special_avx2.txt         # Regression log (6/6 PASS)
   RESUMEN_DECISION.md           # Keep vs. archive engineering summary
-archive/                        # Archived experiments (Wilson/MPFR, sieves, non-MR traps)
+archive/                        # Archived/cut experiments (Wilson/MPFR, sieves, non-MR traps, Estrin cut)
 ```
 
 ---
@@ -139,8 +146,38 @@ Accuracy vs. `long double` (`std::lgammal`, `benchmarks/test_logfact_avx2.txt`, 
 
 ---
 
+## Discrete Log-Likelihoods (`log_hypergeom`, `log_negbinom`, `log_betabinom`)
+
+Data from `benchmarks/linea1_discrete_avx2.csv` (single core, genomic/Bayesian asymmetric tails, error vs. `long double`):
+
+| Primitive | Regime | `std::lgamma` (ns/op) | `AVX2 fused` (ns/op) | Speedup | `AVX2 err` | `Naive double err` | Precision gain |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `log_hypergeom_pmf` | DRAM (60 MiB) | 72.52 | **11.64** | **6.23x** | `9.63e-14` | `5.19e-12` | **53.9x** |
+| `log_negbinom_pmf` | L1/L2 (4K) | 33.89 | **4.42** | **7.66x** | `1.14e-13` | `8.43e-11` | **738.7x** |
+| `log_negbinom_pmf` | DRAM (60 MiB) | 31.88 | **6.03** | **5.28x** | `4.68e-14` | `9.93e-13` | **21.2x** |
+| `log_betabinom_pmf` | L1/L2 (4K) | 54.05 | **8.21** | **6.58x** | `2.48e-13` | `1.25e-11` | **50.5x** |
+| `log_betabinom_pmf` | DRAM (60 MiB) | 59.78 | **11.87** | **5.04x** | `2.49e-13` | `2.35e-12` | **9.4x** |
+
+---
+
+## Special Functions (`lib/special_avx2.hpp`: `digamma`, `erfcx`, `log_ndtr`)
+
+Data from `benchmarks/linea2_special_avx2.csv` (P-core 0 pinned, $N = 4096$):
+
+| Function | Range | Reference (ns/op) | `AVX2` (ns/op) | Speedup | `max_rel_err` | Notes |
+|---|---|---:|---:|---:|---:|---|
+| `digamma` | `[10, 1000]` | 5.34 (`boost::math`) | **1.20** | **4.44x** | `4.36e-16` | Exact recurrence for $x < 10$ |
+| `erfcx` | `[0, 4)` | 17.25 (`exp*erfc`) | **2.00** | **8.63x** | `8.25e-15` | 2-region Clenshaw Chebyshev |
+| `erfcx` | `[4, 25]` | 23.65 (`exp*erfc`) | **2.09** | **11.31x** | `5.90e-14` | Asymptotic $s = 16/x^2$ |
+| `erfcx` | `[30, 1000]` | 115.52 (Laplace CF) | **1.86** | **62.17x** | `2.18e-15` | Naive `exp*erfc` gives **4096/4096 NaN** |
+| `log_ndtr` | `[-35, 0]` | 23.44 (`log(0.5*erfc)`) | **4.18** | **5.60x** | `3.33e-15` | Uses $-\tfrac{x^2}{2}-\ln 2+\ln\operatorname{erfcx}(-x/\sqrt{2})$ |
+| `log_ndtr` | `[-500, -40]` | 23.44 | **4.18** | **5.61x** | **`2.22e-16`** | Naive `log(0.5*erfc)` gives **4096/4096 `-inf`** |
+
+---
+
 ## Archive
 
-Historical experiments that were either closed or superseded live under `archive/`:
+Historical or cut experiments live under `archive/`:
+- **Estrin vs. Horner cut experiment (`archive/src/exp_linea3_estrin_cut.cpp`)**: cut — on Raptor Lake OoO, Estrin only gained +4%–11% over Horner (below the 25% threshold to justify a Remez/Estrin code generator).
 - **Wilson + MPFR/GMP (`archive/src/jijuprimos_v7*.cpp`)**: closed after exact 14/14 recall on `[701, 801]` (2877 digits); confirmed $O(p \log p)$ bit scaling and MPFR `lgamma` contention past 8 threads.
 - **Segmented Sieve & Non-MR Traps (`archive/src/seg_sieve_v3.cpp`, `archive/src/bench_nonmr_traps.cpp`, `archive/src/triangulador_v2.cpp`)**: bitpacked OpenMP sieve (`49.6 ms` for $\pi(10^9)$) and Baillie-PSW vs. deterministic MR-7 / Euler-Jacobi(3) benchmarks.

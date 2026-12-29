@@ -1,0 +1,7 @@
+function,range,ref_ns,avx2_ns,speedup,max_rel_err,note
+digamma,"[10, 1000]",5.339,1.203,4.44,4.360e-16,"vs boost::math::digamma"
+erfcx,"[0, 4)",17.250,1.998,8.63,8.250e-15,"vs exp(x^2)*std::erfc(x)"
+erfcx,"[4, 25]",23.651,2.090,11.31,5.902e-14,"vs exp(x^2)*std::erfc(x)"
+erfcx,"[30, 1000]",115.524,1.858,62.17,2.179e-15,"vs Laplace CF (naive NaN=4096/4096)"
+log_ndtr,"[-35, 0]",23.443,4.185,5.60,3.331e-15,"vs log(0.5*erfc(-x/sqrt2))"
+log_ndtr,"[-500, -40]",23.443,4.175,5.61,2.220e-16,"no underflow (naive -inf=4096/4096)"

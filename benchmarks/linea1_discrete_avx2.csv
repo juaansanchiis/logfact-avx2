@@ -1,0 +1,7 @@
+primitive,regime,N,std_lgamma_ns,avx2_ns,speedup,avx2_err_vs_ld,naive_err_vs_ld,prec_gain
+log_hypergeom_pmf,"L1/L2 (4K)",4096,50.726,18.509,2.74,6.751e-13,3.192e-11,47.3
+log_negbinom_pmf,"L1/L2 (4K)",4096,33.888,4.424,7.66,1.141e-13,8.431e-11,738.7
+log_betabinom_pmf,"L1/L2 (4K)",4096,54.047,8.210,6.58,2.475e-13,1.251e-11,50.5
+log_hypergeom_pmf,"DRAM (1.5M)",1572864,72.525,11.641,6.23,9.632e-14,5.194e-12,53.9
+log_negbinom_pmf,"DRAM (1.5M)",1572864,31.877,6.035,5.28,4.684e-14,9.933e-13,21.2
+log_betabinom_pmf,"DRAM (1.5M)",1572864,59.776,11.869,5.04,2.492e-13,2.351e-12,9.4

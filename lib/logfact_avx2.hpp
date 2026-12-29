@@ -113,6 +113,34 @@ namespace detail {
     return std::lgamma(u) + std::lgamma(v) - std::lgamma(u + v);
 }
 
+// Scalar ln(P(X = k | N, K, n)) for Hypergeometric distribution:
+//   ln C(K, k) + ln C(N - K, n - k) - ln C(N, n)
+[[gnu::always_inline]] inline double log_hypergeom_pmf_scalar(double N, double K, double n, double k) noexcept {
+    if (N < 0.0 || K < 0.0 || K > N || n < 0.0 || n > N) return -std::numeric_limits<double>::infinity();
+    const double nk = n - k;
+    const double NK = N - K;
+    if (k < 0.0 || k > K || nk < 0.0 || nk > NK) return -std::numeric_limits<double>::infinity();
+    return log_binom_scalar(K, k) + log_binom_scalar(NK, nk) - log_binom_scalar(N, n);
+}
+
+// Scalar ln(P(X = k | r, p)) for Negative Binomial distribution:
+//   ln Gamma(k + r) - ln Gamma(k + 1) - ln Gamma(r) + r * ln(p) + k * ln(1 - p)
+[[gnu::always_inline]] inline double log_negbinom_pmf_scalar(double k, double r, double p) noexcept {
+    if (k < 0.0 || r <= 0.0 || p < 0.0 || p > 1.0) return -std::numeric_limits<double>::infinity();
+    if (p == 1.0) return (k == 0.0) ? 0.0 : -std::numeric_limits<double>::infinity();
+    if (p == 0.0) return -std::numeric_limits<double>::infinity();
+    // ln(Gamma(k+r) / (Gamma(k+1) * Gamma(r))) = ln C(k + r - 1, k)
+    const double comb = log_binom_scalar(k + r - 1.0, k);
+    return comb + std::fma(r, std::log(p), k * std::log1p(-p));
+}
+
+// Scalar ln(P(X = k | n, alpha, beta)) for Beta-Binomial distribution:
+//   ln C(n, k) + ln B(k + alpha, n - k + beta) - ln B(alpha, beta)
+[[gnu::always_inline]] inline double log_betabinom_pmf_scalar(double n, double k, double alpha, double beta) noexcept {
+    if (k < 0.0 || k > n || alpha <= 0.0 || beta <= 0.0) return -std::numeric_limits<double>::infinity();
+    return log_binom_scalar(n, k) + log_beta_scalar(k + alpha, (n - k) + beta) - log_beta_scalar(alpha, beta);
+}
+
 #if defined(__AVX2__) && defined(__FMA__)
 
 namespace detail {
@@ -215,6 +243,24 @@ namespace detail {
     const __m256d vcorr = _mm256_sub_pd(stirling3_corr_avx2(_mm256_div_pd(vone, vxA)),
                                         stirling3_corr_avx2(_mm256_div_pd(vone, vxB)));
     return _mm256_fmadd_pd(vdelta, _mm256_add_pd(vlogA, vpoly), vcorr);
+}
+
+// Core AVX2 cancellation-free ln C(n, k) assuming min(k, n - k) >= 10.
+[[gnu::always_inline]] inline __m256d log_binom_core_avx2(__m256d vn, __m256d vk) noexcept {
+    const __m256d vnk = _mm256_sub_pd(vn, vk);
+    const __m256d vks = _mm256_min_pd(vk, vnk);
+    const __m256d vB  = _mm256_max_pd(vk, vnk);
+    return _mm256_sub_pd(logfact_diff_avx2(vB, vks), logfact_stirling3_core_avx2(vks));
+}
+
+// Core AVX2 cancellation-free ln B(a, b) assuming min(a, b) >= 11.
+[[gnu::always_inline]] inline __m256d log_beta_core_avx2(__m256d va, __m256d vb) noexcept {
+    const __m256d vone = _mm256_set1_pd(1.0);
+    const __m256d vu   = _mm256_min_pd(va, vb);
+    const __m256d vv   = _mm256_max_pd(va, vb);
+    const __m256d lgu  = logfact_stirling3_core_avx2(_mm256_sub_pd(vu, vone));
+    const __m256d diff = logfact_diff_avx2(_mm256_sub_pd(vv, vone), vu);
+    return _mm256_sub_pd(lgu, diff);
 }
 
 } // namespace detail
@@ -353,6 +399,133 @@ inline void log_beta_batch_avx2(const double* __restrict as,
     }
 }
 
+// 5. Fused, cancellation-free Batch AVX2 evaluation of Hypergeometric log-PMF:
+//    ln P(X = k | N, K, n) = ln C(K, k) + ln C(N - K, n - k) - ln C(N, n).
+// Fast path: all 6 half-terms (k, K-k, n-k, (N-K)-(n-k), n, N-n) >= 10.0.
+inline void log_hypergeom_pmf_batch_avx2(const double* __restrict Ns,
+                                         const double* __restrict Ks,
+                                         const double* __restrict ns,
+                                         const double* __restrict ks,
+                                         double* __restrict out,
+                                         std::size_t n_elem) noexcept {
+    const __m256d vmin = _mm256_set1_pd(10.0);
+    std::size_t i = 0;
+    for (; i + 4 <= n_elem; i += 4) {
+        const __m256d vN  = _mm256_loadu_pd(Ns + i);
+        const __m256d vK  = _mm256_loadu_pd(Ks + i);
+        const __m256d vn  = _mm256_loadu_pd(ns + i);
+        const __m256d vk  = _mm256_loadu_pd(ks + i);
+
+        const __m256d vNK   = _mm256_sub_pd(vN, vK);
+        const __m256d vnk   = _mm256_sub_pd(vn, vk);
+        const __m256d vKk   = _mm256_sub_pd(vK, vk);
+        const __m256d vNK_nk = _mm256_sub_pd(vNK, vnk);
+        const __m256d vNn   = _mm256_sub_pd(vN, vn);
+
+        // Minimum across all 6 binomial legs must be >= 10.0
+        __m256d m = _mm256_min_pd(_mm256_min_pd(vk, vKk), _mm256_min_pd(vnk, vNK_nk));
+        m = _mm256_min_pd(m, _mm256_min_pd(vn, vNn));
+
+        const int fallback = _mm256_movemask_pd(_mm256_cmp_pd(m, vmin, _CMP_LT_OQ));
+        if (__builtin_expect(fallback != 0, 0)) {
+            for (std::size_t lane = 0; lane < 4; ++lane) {
+                out[i + lane] = log_hypergeom_pmf_scalar(Ns[i + lane], Ks[i + lane], ns[i + lane], ks[i + lane]);
+            }
+            continue;
+        }
+
+        const __m256d c1 = detail::log_binom_core_avx2(vK, vk);
+        const __m256d c2 = detail::log_binom_core_avx2(vNK, vnk);
+        const __m256d c3 = detail::log_binom_core_avx2(vN, vn);
+        _mm256_storeu_pd(out + i, _mm256_sub_pd(_mm256_add_pd(c1, c2), c3));
+    }
+    for (; i < n_elem; ++i) {
+        out[i] = log_hypergeom_pmf_scalar(Ns[i], Ks[i], ns[i], ks[i]);
+    }
+}
+
+// 6. Fused, cancellation-free Batch AVX2 evaluation of Negative Binomial log-PMF:
+//    ln P(X = k | r, p) = ln C(k + r - 1, k) + r * ln(p) + k * ln(1 - p).
+// Fast path: k >= 10.0, r >= 11.0, 0 < p < 1.
+inline void log_negbinom_pmf_batch_avx2(const double* __restrict ks,
+                                        const double* __restrict rs,
+                                        const double* __restrict ps,
+                                        double* __restrict out,
+                                        std::size_t n_elem) noexcept {
+    const __m256d vmin_k = _mm256_set1_pd(10.0);
+    const __m256d vmin_r = _mm256_set1_pd(11.0);
+    const __m256d vzero  = _mm256_set1_pd(0.0);
+    const __m256d vone   = _mm256_set1_pd(1.0);
+
+    std::size_t i = 0;
+    for (; i + 4 <= n_elem; i += 4) {
+        const __m256d vk = _mm256_loadu_pd(ks + i);
+        const __m256d vr = _mm256_loadu_pd(rs + i);
+        const __m256d vp = _mm256_loadu_pd(ps + i);
+
+        const __m256d bad1 = _mm256_or_pd(_mm256_cmp_pd(vk, vmin_k, _CMP_LT_OQ),
+                                          _mm256_cmp_pd(vr, vmin_r, _CMP_LT_OQ));
+        const __m256d bad2 = _mm256_or_pd(_mm256_cmp_pd(vp, vzero, _CMP_LE_OQ),
+                                          _mm256_cmp_pd(vp, vone, _CMP_GE_OQ));
+        const int fallback = _mm256_movemask_pd(_mm256_or_pd(bad1, bad2));
+        if (__builtin_expect(fallback != 0, 0)) {
+            for (std::size_t lane = 0; lane < 4; ++lane) {
+                out[i + lane] = log_negbinom_pmf_scalar(ks[i + lane], rs[i + lane], ps[i + lane]);
+            }
+            continue;
+        }
+
+        const __m256d vn    = _mm256_add_pd(vk, _mm256_sub_pd(vr, vone));
+        const __m256d vcomb = detail::log_binom_core_avx2(vn, vk);
+        const __m256d vlp   = detail::fast_log_avx2(vp);
+        const __m256d vl1mp = detail::fast_log_avx2(_mm256_sub_pd(vone, vp));
+        const __m256d vres  = _mm256_add_pd(vcomb, _mm256_fmadd_pd(vr, vlp, _mm256_mul_pd(vk, vl1mp)));
+        _mm256_storeu_pd(out + i, vres);
+    }
+    for (; i < n_elem; ++i) {
+        out[i] = log_negbinom_pmf_scalar(ks[i], rs[i], ps[i]);
+    }
+}
+
+// 7. Fused, cancellation-free Batch AVX2 evaluation of Beta-Binomial log-PMF:
+//    ln P(X = k | n, alpha, beta) = ln C(n, k) + ln B(k + alpha, n - k + beta) - ln B(alpha, beta).
+// Fast path: k >= 10, (n - k) >= 10, alpha >= 11, beta >= 11.
+inline void log_betabinom_pmf_batch_avx2(const double* __restrict ns,
+                                         const double* __restrict ks,
+                                         const double* __restrict alphas,
+                                         const double* __restrict betas,
+                                         double* __restrict out,
+                                         std::size_t n_elem) noexcept {
+    const __m256d vmin_k = _mm256_set1_pd(10.0);
+    const __m256d vmin_a = _mm256_set1_pd(11.0);
+    std::size_t i = 0;
+    for (; i + 4 <= n_elem; i += 4) {
+        const __m256d vn  = _mm256_loadu_pd(ns + i);
+        const __m256d vk  = _mm256_loadu_pd(ks + i);
+        const __m256d va  = _mm256_loadu_pd(alphas + i);
+        const __m256d vb  = _mm256_loadu_pd(betas + i);
+        const __m256d vnk = _mm256_sub_pd(vn, vk);
+
+        const __m256d bad_k = _mm256_cmp_pd(_mm256_min_pd(vk, vnk), vmin_k, _CMP_LT_OQ);
+        const __m256d bad_a = _mm256_cmp_pd(_mm256_min_pd(va, vb), vmin_a, _CMP_LT_OQ);
+        const int fallback  = _mm256_movemask_pd(_mm256_or_pd(bad_k, bad_a));
+        if (__builtin_expect(fallback != 0, 0)) {
+            for (std::size_t lane = 0; lane < 4; ++lane) {
+                out[i + lane] = log_betabinom_pmf_scalar(ns[i + lane], ks[i + lane], alphas[i + lane], betas[i + lane]);
+            }
+            continue;
+        }
+
+        const __m256d c_bin = detail::log_binom_core_avx2(vn, vk);
+        const __m256d b_num = detail::log_beta_core_avx2(_mm256_add_pd(vk, va), _mm256_add_pd(vnk, vb));
+        const __m256d b_den = detail::log_beta_core_avx2(va, vb);
+        _mm256_storeu_pd(out + i, _mm256_add_pd(c_bin, _mm256_sub_pd(b_num, b_den)));
+    }
+    for (; i < n_elem; ++i) {
+        out[i] = log_betabinom_pmf_scalar(ns[i], ks[i], alphas[i], betas[i]);
+    }
+}
+
 #else
 
 inline void logfact_stirling3_batch_avx2(const double* __restrict xs,
@@ -380,6 +553,32 @@ inline void log_beta_batch_avx2(const double* __restrict as,
                                 double* __restrict out,
                                 std::size_t n_elem) noexcept {
     for (std::size_t i = 0; i < n_elem; ++i) out[i] = log_beta_scalar(as[i], bs[i]);
+}
+
+inline void log_hypergeom_pmf_batch_avx2(const double* __restrict Ns,
+                                         const double* __restrict Ks,
+                                         const double* __restrict ns,
+                                         const double* __restrict ks,
+                                         double* __restrict out,
+                                         std::size_t n_elem) noexcept {
+    for (std::size_t i = 0; i < n_elem; ++i) out[i] = log_hypergeom_pmf_scalar(Ns[i], Ks[i], ns[i], ks[i]);
+}
+
+inline void log_negbinom_pmf_batch_avx2(const double* __restrict ks,
+                                        const double* __restrict rs,
+                                        const double* __restrict ps,
+                                        double* __restrict out,
+                                        std::size_t n_elem) noexcept {
+    for (std::size_t i = 0; i < n_elem; ++i) out[i] = log_negbinom_pmf_scalar(ks[i], rs[i], ps[i]);
+}
+
+inline void log_betabinom_pmf_batch_avx2(const double* __restrict ns,
+                                         const double* __restrict ks,
+                                         const double* __restrict alphas,
+                                         const double* __restrict betas,
+                                         double* __restrict out,
+                                         std::size_t n_elem) noexcept {
+    for (std::size_t i = 0; i < n_elem; ++i) out[i] = log_betabinom_pmf_scalar(ns[i], ks[i], alphas[i], betas[i]);
 }
 
 #endif
