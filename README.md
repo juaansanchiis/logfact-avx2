@@ -4,7 +4,7 @@ Header-only C++20 library for fast batch evaluation of $\ln(n!) = \ln\Gamma(n + 
 
 Measured on Intel Core i7-14700HX (Windows 11, MSYS2 UCRT64 `g++ 16.2.0`, `-O3 -march=native -std=c++20`):
 - **`logfact_stirling3_batch_avx2`**: **4.4x–5.4x** faster than `std::lgamma` from $N = 4$ up to $64\text{ MiB}$ (DRAM), `max_rel_err < 5e-16` for $n \ge 100$.
-- **Fused primitives (`log_binom`, `log_beta`, `log_poisson_pmf`)**: **3.9x–6.9x** faster than `std::lgamma` even in DRAM (`48 MiB`), with **zero intermediate array writes** and a cancellation-free Poisson formulation that is **11.5x more accurate** than naive `k*std::log(lambda) - lambda - std::lgamma(k+1)` around the mode ($\lambda \approx k$).
+- **Fused primitives (`log_binom`, `log_beta`, `log_poisson_pmf`)**: **4.0x–6.0x** faster than `std::lgamma` even in DRAM (`48 MiB`), with **zero intermediate array writes** and analytic cancellation-free identities that are **559x–777x more accurate** than naive `std::lgamma` in `double` on asymmetric tails ($k \ll n$, $a \ll b$) and **11.5x more accurate** on modal Poisson ($\lambda \approx k$).
 
 ---
 
@@ -114,21 +114,28 @@ Data from `benchmarks/exp_frontier_batch_cache.csv` (`[1000, 2000]`, single thre
 
 ---
 
-## Fused Statistical Primitives (`L1/L2` → `L3` → `DRAM`)
+## Fused Statistical Primitives (`L1/L2` → `L3` → `DRAM`) & Cancellation Resistance
 
-Data from `benchmarks/stat_primitives_avx2.csv` (single core, 3 arrays = 24 B/op):
+Speed data from `benchmarks/stat_primitives_avx2.csv` (single core, 3 arrays = 24 B/op):
 
-| Primitive | Regime | R+W MiB | `std::lgamma` (ns/op) | `AVX2 fused` (ns/op) | Speedup | `max_rel_err` |
-|---|---|---:|---:|---:|---:|---:|
-| `log_binom(n, k)` | L1/L2 (4K) | 0.09 | 17.211 | **2.912** | **5.91x** | `5.46e-15` |
-| `log_binom(n, k)` | L3 (262K) | 6.00 | 18.559 | **2.752** | **6.75x** | `8.27e-15` |
-| `log_binom(n, k)` | **DRAM (2.1M)** | **48.00** | 19.364 | **2.797** | **6.92x** | `8.32e-15` |
-| `log_beta(a, b)` | L1/L2 (4K) | 0.09 | 16.091 | **2.774** | **5.80x** | `1.34e-14` |
-| `log_beta(a, b)` | **DRAM (2.1M)** | **48.00** | 20.374 | **3.580** | **5.69x** | `1.87e-14` |
-| `log_poisson_pmf(k, λ)` | L1/L2 (4K) | 0.09 | 8.466 | **2.152** | **3.93x** | `6.89e-14`* |
-| `log_poisson_pmf(k, λ)` | **DRAM (2.1M)** | **48.00** | 9.165 | **2.086** | **4.39x** | `6.89e-14`* |
+| Primitive | Regime | R+W MiB | `std::lgamma` (ns/op) | `AVX2 fused` (ns/op) | Speedup |
+|---|---|---:|---:|---:|---:|
+| `log_binom(n, k)` | L1/L2 (4K) | 0.09 | 18.589 | **3.121** | **5.96x** |
+| `log_binom(n, k)` | **DRAM (2.1M)** | **48.00** | 25.905 | **4.346** | **5.96x** |
+| `log_beta(a, b)` | L1/L2 (4K) | 0.09 | 17.681 | **3.000** | **5.89x** |
+| `log_beta(a, b)` | **DRAM (2.1M)** | **48.00** | 19.499 | **3.357** | **5.81x** |
+| `log_poisson_pmf(k, λ)` | L1/L2 (4K) | 0.09 | 8.790 | **2.222** | **3.96x** |
+| `log_poisson_pmf(k, λ)` | **DRAM (2.1M)** | **48.00** | 13.124 | **3.160** | **4.15x** |
 
-*\*For `log_poisson_pmf` around the mode ($\lambda \approx k$), naive `k*std::log(lambda) - lambda - std::lgamma(k+1)` suffers catastrophic cancellation (`7.92e-13` error vs. `long double`). Rewriting with $x = k + 0.5$ as $k\ln(\lambda/x) + (x-\lambda) - \tfrac{1}{2}\ln x - \tfrac{1}{2}\ln(2\pi) - \text{corr}(x)$ cuts error to **`6.89e-14`** (11.5x more accurate than the naive `double` baseline) while reusing `1/x` from Stirling at zero extra division cost.*
+Accuracy vs. `long double` (`std::lgammal`, `benchmarks/test_logfact_avx2.txt`, **15/15 PASS**):
+
+| Regime (prone to catastrophic cancellation) | Naive `double` (`std::lgamma`) | **`jiju` AVX2** | Precision gain |
+|---|---:|---:|---:|
+| `log_binom` asymmetric ($n \in [10^5, 10^6],\, k \in [15, 100]$) | `1.542e-11` | **`1.985e-14`** | **777x more accurate** |
+| `log_beta` asymmetric ($a \in [15, 100],\, b \in [10^5, 10^6]$) | `1.692e-11` | **`3.025e-14`** | **559x more accurate** |
+| `log_poisson_pmf` modal ($k \in [100, 2000],\, \lambda \approx k$) | `7.916e-13` | **`6.892e-14`** | **11.5x more accurate** |
+
+*How it works:* Using symmetry ($k' = \min(k, n-k)$ for `log_binom`, $u = \min(a, b)$ for `log_beta`), the difference $\ln\Gamma(B+\delta+1) - \ln\Gamma(B+1)$ always satisfies $t = \delta / (x_A + x_B) \le \tfrac{1}{3}$. Writing $x_B \cdot 2\operatorname{artanh}(t) - \delta = \delta\big[-t + (1-t)t^2 S(t^2)\big]$ cancels the linear $\delta$ term analytically before summation and replaces one `fast_log_avx2` call with a branchless 15-FMA Horner tail $S(t^2)$.
 
 ---
 

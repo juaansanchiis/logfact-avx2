@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,49 @@ namespace jiju {
 inline constexpr double kHalfLog2Pi = 0.91893853320467274178032973640561764;
 inline constexpr double kLn2        = 0.69314718055994530941723212145817657;
 
+namespace detail {
+
+[[gnu::always_inline]] inline double stirling3_corr_scalar(double inv_x) noexcept {
+    const double inv_x2 = inv_x * inv_x;
+    return inv_x * (-1.0 / 24.0 + inv_x2 * (7.0 / 2880.0 - (31.0 / 40320.0) * inv_x2));
+}
+
+// Evaluates S(t^2) = sum_{m=1}^{16} t^{2(m-1)} / (2m + 1) = (artanh(t)/t - 1) / t^2.
+// Machine precision (< 2e-17) for all |t| <= 1/3.
+[[gnu::always_inline]] inline double artanh_tail_scalar(double t2) noexcept {
+    double s = 1.0 / 33.0;
+    s = std::fma(s, t2, 1.0 / 31.0);
+    s = std::fma(s, t2, 1.0 / 29.0);
+    s = std::fma(s, t2, 1.0 / 27.0);
+    s = std::fma(s, t2, 1.0 / 25.0);
+    s = std::fma(s, t2, 1.0 / 23.0);
+    s = std::fma(s, t2, 1.0 / 21.0);
+    s = std::fma(s, t2, 1.0 / 19.0);
+    s = std::fma(s, t2, 1.0 / 17.0);
+    s = std::fma(s, t2, 1.0 / 15.0);
+    s = std::fma(s, t2, 1.0 / 13.0);
+    s = std::fma(s, t2, 1.0 / 11.0);
+    s = std::fma(s, t2, 1.0 / 9.0);
+    s = std::fma(s, t2, 1.0 / 7.0);
+    s = std::fma(s, t2, 1.0 / 5.0);
+    s = std::fma(s, t2, 1.0 / 3.0);
+    return s;
+}
+
+// Cancellation-free ln(Gamma(A + 1)) - ln(Gamma(B + 1)) for A = B + delta,
+// B >= 10, 0 <= delta <= B (so t = delta / (xA + xB) <= 1/3).
+[[gnu::always_inline]] inline double logfact_diff_scalar(double B, double delta) noexcept {
+    const double xB = B + 0.5;
+    const double xA = xB + delta;
+    const double t  = delta / (xA + xB);
+    const double t2 = t * t;
+    const double poly = std::fma((1.0 - t) * t2, artanh_tail_scalar(t2), -t);
+    const double corr = stirling3_corr_scalar(1.0 / xA) - stirling3_corr_scalar(1.0 / xB);
+    return std::fma(delta, std::log(xA) + poly, corr);
+}
+
+} // namespace detail
+
 // Scalar Stirling expansion of ln(n!) = ln(Gamma(n + 1)) centered at x = n + 0.5:
 //   ln Gamma(x + 1/2) = x ln x - x + 0.5 ln(2*pi) - 1/(24 x) + 7/(2880 x^3) - 31/(40320 x^5)
 // Accuracy:
@@ -25,19 +69,21 @@ inline constexpr double kLn2        = 0.69314718055994530941723212145817657;
         return std::lgamma(n + 1.0);
     }
     const double x = n + 0.5;
-    const double inv_x = 1.0 / x;
-    const double inv_x2 = inv_x * inv_x;
-    const double corr = inv_x * (-1.0 / 24.0 + inv_x2 * (7.0 / 2880.0 - (31.0 / 40320.0) * inv_x2));
+    const double corr = detail::stirling3_corr_scalar(1.0 / x);
     return std::fma(x, std::log(x), -x + kHalfLog2Pi + corr);
 }
 
 // Scalar ln(C(n, k)) = ln(n!) - ln(k!) - ln((n-k)!)
+// Uses symmetry k' = min(k, n-k) and cancellation-free diff when (n - k') >= 10.
 [[gnu::always_inline]] inline double log_binom_scalar(double n, double k) noexcept {
     if (k < 0.0 || k > n) return -std::numeric_limits<double>::infinity();
     if (k == 0.0 || k == n) return 0.0;
-    return logfact_stirling3_scalar(n)
-         - logfact_stirling3_scalar(k)
-         - logfact_stirling3_scalar(n - k);
+    const double ks = std::min(k, n - k);
+    const double B  = n - ks;
+    if (B >= 10.0) {
+        return detail::logfact_diff_scalar(B, ks) - logfact_stirling3_scalar(ks);
+    }
+    return std::lgamma(n + 1.0) - std::lgamma(ks + 1.0) - std::lgamma(B + 1.0);
 }
 
 // Scalar ln(P(K = k | lambda)) = k * ln(lambda) - lambda - ln(k!)
@@ -51,17 +97,20 @@ inline constexpr double kLn2        = 0.69314718055994530941723212145817657;
     }
     const double x = k + 0.5;
     const double inv_x = 1.0 / x;
-    const double inv_x2 = inv_x * inv_x;
-    const double corr = inv_x * (-1.0 / 24.0 + inv_x2 * (7.0 / 2880.0 - (31.0 / 40320.0) * inv_x2));
+    const double corr = detail::stirling3_corr_scalar(inv_x);
     return std::fma(k, std::log(lambda * inv_x), (x - lambda) - 0.5 * std::log(x) - kHalfLog2Pi - corr);
 }
 
 // Scalar ln(B(a, b)) = ln(Gamma(a)) + ln(Gamma(b)) - ln(Gamma(a + b))
+// Uses symmetry u = min(a, b), v = max(a, b) and cancellation-free diff when v >= 11.
 [[gnu::always_inline]] inline double log_beta_scalar(double a, double b) noexcept {
     if (a <= 0.0 || b <= 0.0) return std::numeric_limits<double>::quiet_NaN();
-    return logfact_stirling3_scalar(a - 1.0)
-         + logfact_stirling3_scalar(b - 1.0)
-         - logfact_stirling3_scalar(a + b - 1.0);
+    const double u = std::min(a, b);
+    const double v = std::max(a, b);
+    if (v >= 11.0) {
+        return logfact_stirling3_scalar(u - 1.0) - detail::logfact_diff_scalar(v - 1.0, u);
+    }
+    return std::lgamma(u) + std::lgamma(v) - std::lgamma(u + v);
 }
 
 #if defined(__AVX2__) && defined(__FMA__)
@@ -69,8 +118,6 @@ inline constexpr double kLn2        = 0.69314718055994530941723212145817657;
 namespace detail {
 
 // Fast vectorized natural logarithm for positive finite IEEE-754 doubles.
-// Range reduction x = 2^e * m, m in [sqrt(0.5), sqrt(2)],
-// t = (m - 1) / (m + 1), ln(m) = 2 * t * sum_{k=0}^{9} t^{2k} / (2k + 1).
 [[gnu::always_inline]] inline __m256d fast_log_avx2(__m256d x) noexcept {
     const __m256i exp_mask  = _mm256_set1_epi64x(0x7FF0000000000000LL);
     const __m256i mant_mask = _mm256_set1_epi64x(0x000FFFFFFFFFFFFFLL);
@@ -110,24 +157,64 @@ namespace detail {
     return _mm256_fmadd_pd(e_dbl, _mm256_set1_pd(kLn2), _mm256_mul_pd(t, p));
 }
 
+[[gnu::always_inline]] inline __m256d stirling3_corr_avx2(__m256d vinvx) noexcept {
+    const __m256d vc1 = _mm256_set1_pd(-1.0 / 24.0);
+    const __m256d vc2 = _mm256_set1_pd(7.0 / 2880.0);
+    const __m256d vc3 = _mm256_set1_pd(-31.0 / 40320.0);
+    const __m256d vinvx2 = _mm256_mul_pd(vinvx, vinvx);
+    __m256d vcorr = _mm256_fmadd_pd(vc3, vinvx2, vc2);
+    vcorr         = _mm256_fmadd_pd(vcorr, vinvx2, vc1);
+    return _mm256_mul_pd(vcorr, vinvx);
+}
+
 // Core AVX2 Stirling-3 for 4 lanes of vn >= 10.0: computes ln(Gamma(vn + 1)).
 [[gnu::always_inline]] inline __m256d logfact_stirling3_core_avx2(__m256d vn) noexcept {
     const __m256d vhalf = _mm256_set1_pd(0.5);
     const __m256d vone  = _mm256_set1_pd(1.0);
     const __m256d vhl2p = _mm256_set1_pd(kHalfLog2Pi);
-    const __m256d vc1   = _mm256_set1_pd(-1.0 / 24.0);
-    const __m256d vc2   = _mm256_set1_pd(7.0 / 2880.0);
-    const __m256d vc3   = _mm256_set1_pd(-31.0 / 40320.0);
 
-    const __m256d vx     = _mm256_add_pd(vn, vhalf);
-    const __m256d vlogx  = fast_log_avx2(vx);
-    const __m256d vinvx  = _mm256_div_pd(vone, vx);
-    const __m256d vinvx2 = _mm256_mul_pd(vinvx, vinvx);
-    __m256d vcorr        = _mm256_fmadd_pd(vc3, vinvx2, vc2);
-    vcorr                = _mm256_fmadd_pd(vcorr, vinvx2, vc1);
-    vcorr                = _mm256_mul_pd(vcorr, vinvx);
-    __m256d vres         = _mm256_fmsub_pd(vx, vlogx, vx);
+    const __m256d vx    = _mm256_add_pd(vn, vhalf);
+    const __m256d vlogx = fast_log_avx2(vx);
+    const __m256d vcorr = stirling3_corr_avx2(_mm256_div_pd(vone, vx));
+    const __m256d vres  = _mm256_fmsub_pd(vx, vlogx, vx);
     return _mm256_add_pd(vres, _mm256_add_pd(vhl2p, vcorr));
+}
+
+// Cancellation-free AVX2 evaluation of ln(Gamma(B + delta + 1)) - ln(Gamma(B + 1))
+// for B >= 10 and 0 <= delta <= B (so t = delta / (xA + xB) <= 1/3).
+// Uses only 1 fast_log_avx2 instead of 2 and eliminates linear cancellation analytically.
+[[gnu::always_inline]] inline __m256d logfact_diff_avx2(__m256d vB, __m256d vdelta) noexcept {
+    const __m256d vhalf = _mm256_set1_pd(0.5);
+    const __m256d vone  = _mm256_set1_pd(1.0);
+
+    const __m256d vxB = _mm256_add_pd(vB, vhalf);
+    const __m256d vxA = _mm256_add_pd(vxB, vdelta);
+    const __m256d vt  = _mm256_div_pd(vdelta, _mm256_add_pd(vxA, vxB));
+    const __m256d vt2 = _mm256_mul_pd(vt, vt);
+
+    __m256d s = _mm256_set1_pd(1.0 / 33.0);
+    s = _mm256_fmadd_pd(s, vt2, _mm256_set1_pd(1.0 / 31.0));
+    s = _mm256_fmadd_pd(s, vt2, _mm256_set1_pd(1.0 / 29.0));
+    s = _mm256_fmadd_pd(s, vt2, _mm256_set1_pd(1.0 / 27.0));
+    s = _mm256_fmadd_pd(s, vt2, _mm256_set1_pd(1.0 / 25.0));
+    s = _mm256_fmadd_pd(s, vt2, _mm256_set1_pd(1.0 / 23.0));
+    s = _mm256_fmadd_pd(s, vt2, _mm256_set1_pd(1.0 / 21.0));
+    s = _mm256_fmadd_pd(s, vt2, _mm256_set1_pd(1.0 / 19.0));
+    s = _mm256_fmadd_pd(s, vt2, _mm256_set1_pd(1.0 / 17.0));
+    s = _mm256_fmadd_pd(s, vt2, _mm256_set1_pd(1.0 / 15.0));
+    s = _mm256_fmadd_pd(s, vt2, _mm256_set1_pd(1.0 / 13.0));
+    s = _mm256_fmadd_pd(s, vt2, _mm256_set1_pd(1.0 / 11.0));
+    s = _mm256_fmadd_pd(s, vt2, _mm256_set1_pd(1.0 / 9.0));
+    s = _mm256_fmadd_pd(s, vt2, _mm256_set1_pd(1.0 / 7.0));
+    s = _mm256_fmadd_pd(s, vt2, _mm256_set1_pd(1.0 / 5.0));
+    s = _mm256_fmadd_pd(s, vt2, _mm256_set1_pd(1.0 / 3.0));
+
+    // poly = -t + (1 - t) * t^2 * S(t^2)
+    const __m256d vpoly = _mm256_fmsub_pd(_mm256_mul_pd(_mm256_sub_pd(vone, vt), vt2), s, vt);
+    const __m256d vlogA = fast_log_avx2(vxA);
+    const __m256d vcorr = _mm256_sub_pd(stirling3_corr_avx2(_mm256_div_pd(vone, vxA)),
+                                        stirling3_corr_avx2(_mm256_div_pd(vone, vxB)));
+    return _mm256_fmadd_pd(vdelta, _mm256_add_pd(vlogA, vpoly), vcorr);
 }
 
 } // namespace detail
@@ -155,9 +242,9 @@ inline void logfact_stirling3_batch_avx2(const double* __restrict xs,
     }
 }
 
-// 2. Fused Batch AVX2 evaluation of ln(C(n, k)) = ln(n!) - ln(k!) - ln((n-k)!).
-// Single pass over memory with zero intermediate buffer writes.
-// Fast path: k >= 10.0 and (n - k) >= 10.0. Falls back per-lane otherwise.
+// 2. Fused, cancellation-free Batch AVX2 evaluation of ln(C(n, k)).
+// Uses symmetry k' = min(k, n-k) and analytic cancellation of ln(n!) - ln((n-k')!).
+// Fast path: k' >= 10.0 (which implies n - k' >= 10.0). Falls back per-lane otherwise.
 inline void log_binom_batch_avx2(const double* __restrict ns,
                                  const double* __restrict ks,
                                  double* __restrict out,
@@ -168,11 +255,11 @@ inline void log_binom_batch_avx2(const double* __restrict ns,
         const __m256d vn  = _mm256_loadu_pd(ns + i);
         const __m256d vk  = _mm256_loadu_pd(ks + i);
         const __m256d vnk = _mm256_sub_pd(vn, vk);
+        const __m256d vks = _mm256_min_pd(vk, vnk); // min(k, n - k)
+        const __m256d vB  = _mm256_max_pd(vk, vnk); // max(k, n - k) = n - ks
 
-        // If k >= 10 and (n - k) >= 10, then n >= 20 automatically.
-        const __m256d bad_k  = _mm256_cmp_pd(vk, vmin, _CMP_LT_OQ);
-        const __m256d bad_nk = _mm256_cmp_pd(vnk, vmin, _CMP_LT_OQ);
-        const int fallback   = _mm256_movemask_pd(_mm256_or_pd(bad_k, bad_nk));
+        // If min(k, n-k) >= 10, then k >= 10, n-k >= 10, and ks <= B automatically.
+        const int fallback = _mm256_movemask_pd(_mm256_cmp_pd(vks, vmin, _CMP_LT_OQ));
         if (__builtin_expect(fallback != 0, 0)) {
             for (std::size_t lane = 0; lane < 4; ++lane) {
                 out[i + lane] = log_binom_scalar(ns[i + lane], ks[i + lane]);
@@ -180,19 +267,17 @@ inline void log_binom_batch_avx2(const double* __restrict ns,
             continue;
         }
 
-        const __m256d lfn  = detail::logfact_stirling3_core_avx2(vn);
-        const __m256d lfk  = detail::logfact_stirling3_core_avx2(vk);
-        const __m256d lfnk = detail::logfact_stirling3_core_avx2(vnk);
-        const __m256d vres = _mm256_sub_pd(lfn, _mm256_add_pd(lfk, lfnk));
-        _mm256_storeu_pd(out + i, vres);
+        const __m256d vdiff = detail::logfact_diff_avx2(vB, vks);
+        const __m256d lfk   = detail::logfact_stirling3_core_avx2(vks);
+        _mm256_storeu_pd(out + i, _mm256_sub_pd(vdiff, lfk));
     }
     for (; i < n_elem; ++i) {
         out[i] = log_binom_scalar(ns[i], ks[i]);
     }
 }
 
-// 3. Fused Batch AVX2 evaluation of ln(P(K = k | lambda)) = k * ln(lambda) - lambda - ln(k!).
-// Uses cancellation-free form around the mode (lambda ~= k):
+// 3. Fused, cancellation-free Batch AVX2 evaluation of ln(P(K = k | lambda)).
+// Around the mode (lambda ~= k), computes:
 //   k * ln(lambda / x) + (x - lambda) - 0.5 * ln(x) - 0.5 * ln(2*pi) - corr(x), x = k + 0.5
 // Fast path: k >= 10.0 and lambda > 0.0. Falls back per-lane otherwise.
 inline void log_poisson_pmf_batch_avx2(const double* __restrict ks,
@@ -204,9 +289,6 @@ inline void log_poisson_pmf_batch_avx2(const double* __restrict ks,
     const __m256d vhalf  = _mm256_set1_pd(0.5);
     const __m256d vone   = _mm256_set1_pd(1.0);
     const __m256d vhl2p  = _mm256_set1_pd(kHalfLog2Pi);
-    const __m256d vc1    = _mm256_set1_pd(-1.0 / 24.0);
-    const __m256d vc2    = _mm256_set1_pd(7.0 / 2880.0);
-    const __m256d vc3    = _mm256_set1_pd(-31.0 / 40320.0);
 
     std::size_t i = 0;
     for (; i + 4 <= n_elem; i += 4) {
@@ -225,15 +307,10 @@ inline void log_poisson_pmf_batch_avx2(const double* __restrict ks,
 
         const __m256d vx       = _mm256_add_pd(vk, vhalf);
         const __m256d vinvx    = _mm256_div_pd(vone, vx);
-        const __m256d vinvx2   = _mm256_mul_pd(vinvx, vinvx);
-        __m256d vcorr          = _mm256_fmadd_pd(vc3, vinvx2, vc2);
-        vcorr                  = _mm256_fmadd_pd(vcorr, vinvx2, vc1);
-        vcorr                  = _mm256_mul_pd(vcorr, vinvx);
-
+        const __m256d vcorr    = detail::stirling3_corr_avx2(vinvx);
         const __m256d vlog_rat = detail::fast_log_avx2(_mm256_mul_pd(vlam, vinvx));
         const __m256d vlog_x   = detail::fast_log_avx2(vx);
 
-        // k * ln(lambda/x) + (x - lambda) - (0.5 * ln(x) + 0.5*ln(2pi) + corr)
         const __m256d vtail = _mm256_add_pd(_mm256_fmadd_pd(vhalf, vlog_x, vhl2p), vcorr);
         const __m256d vres  = _mm256_fmadd_pd(vk, vlog_rat, _mm256_sub_pd(_mm256_sub_pd(vx, vlam), vtail));
         _mm256_storeu_pd(out + i, vres);
@@ -243,8 +320,9 @@ inline void log_poisson_pmf_batch_avx2(const double* __restrict ks,
     }
 }
 
-// 4. Fused Batch AVX2 evaluation of ln(B(a, b)) = ln(Gamma(a)) + ln(Gamma(b)) - ln(Gamma(a + b)).
-// Fast path: a >= 11.0 and b >= 11.0 (so a-1 >= 10, b-1 >= 10, a+b-1 >= 21).
+// 4. Fused, cancellation-free Batch AVX2 evaluation of ln(B(a, b)).
+// Uses symmetry u = min(a, b), v = max(a, b) and analytic cancellation of ln(Gamma(u+v)) - ln(Gamma(v)).
+// Fast path: min(a, b) >= 11.0. Falls back per-lane otherwise.
 inline void log_beta_batch_avx2(const double* __restrict as,
                                 const double* __restrict bs,
                                 double* __restrict out,
@@ -255,10 +333,10 @@ inline void log_beta_batch_avx2(const double* __restrict as,
     for (; i + 4 <= n_elem; i += 4) {
         const __m256d va = _mm256_loadu_pd(as + i);
         const __m256d vb = _mm256_loadu_pd(bs + i);
+        const __m256d vu = _mm256_min_pd(va, vb);
+        const __m256d vv = _mm256_max_pd(va, vb);
 
-        const __m256d bad_a = _mm256_cmp_pd(va, vmin, _CMP_LT_OQ);
-        const __m256d bad_b = _mm256_cmp_pd(vb, vmin, _CMP_LT_OQ);
-        const int fallback  = _mm256_movemask_pd(_mm256_or_pd(bad_a, bad_b));
+        const int fallback = _mm256_movemask_pd(_mm256_cmp_pd(vu, vmin, _CMP_LT_OQ));
         if (__builtin_expect(fallback != 0, 0)) {
             for (std::size_t lane = 0; lane < 4; ++lane) {
                 out[i + lane] = log_beta_scalar(as[i + lane], bs[i + lane]);
@@ -266,15 +344,9 @@ inline void log_beta_batch_avx2(const double* __restrict as,
             continue;
         }
 
-        const __m256d vam1  = _mm256_sub_pd(va, vone);
-        const __m256d vbm1  = _mm256_sub_pd(vb, vone);
-        const __m256d vabm1 = _mm256_add_pd(va, vbm1); // a + b - 1
-
-        const __m256d lga  = detail::logfact_stirling3_core_avx2(vam1);
-        const __m256d lgb  = detail::logfact_stirling3_core_avx2(vbm1);
-        const __m256d lgab = detail::logfact_stirling3_core_avx2(vabm1);
-        const __m256d vres = _mm256_sub_pd(_mm256_add_pd(lga, lgb), lgab);
-        _mm256_storeu_pd(out + i, vres);
+        const __m256d lgu   = detail::logfact_stirling3_core_avx2(_mm256_sub_pd(vu, vone));
+        const __m256d vdiff = detail::logfact_diff_avx2(_mm256_sub_pd(vv, vone), vu);
+        _mm256_storeu_pd(out + i, _mm256_sub_pd(lgu, vdiff));
     }
     for (; i < n_elem; ++i) {
         out[i] = log_beta_scalar(as[i], bs[i]);

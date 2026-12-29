@@ -68,23 +68,30 @@ int check_log_binom() {
               << " | max_rel_err=" << std::scientific << std::setprecision(3) << max_rel << " (limit=2.000e-14)\n";
     if (!ok_bal) ++fails;
 
-    // 2. Asymmetric regime: n in [1e4, 1e5], k in [15, 100] (tests cancellation vs lgamma ref)
+    // 2. Asymmetric regime: n in [1e5, 1e6], k in [15, 100] (tests cancellation vs long double & naive double)
     for (std::size_t i = 0; i < N; ++i) {
         double t = static_cast<double>(i) / static_cast<double>(N - 1);
-        ns[i] = 10000.0 + 90000.0 * t;
+        ns[i] = 100000.0 + 900000.0 * t;
         ks[i] = 15.0 + 85.0 * std::fmod(t * 13.0, 1.0);
     }
     jiju::log_binom_batch_avx2(ns.data(), ks.data(), out.data(), N);
     max_rel = 0.0;
+    double max_rel_naive = 0.0;
     for (std::size_t i = 0; i < N; ++i) {
-        double ref = std::lgamma(ns[i] + 1.0) - std::lgamma(ks[i] + 1.0) - std::lgamma(ns[i] - ks[i] + 1.0);
+        long double nl = static_cast<long double>(ns[i]);
+        long double kl = static_cast<long double>(ks[i]);
+        double ref = static_cast<double>(std::lgammal(nl + 1.0L) - std::lgammal(kl + 1.0L) - std::lgammal(nl - kl + 1.0L));
+        double naive = std::lgamma(ns[i] + 1.0) - std::lgamma(ks[i] + 1.0) - std::lgamma(ns[i] - ks[i] + 1.0);
         double rel = std::abs(out[i] - ref) / std::max(1.0, std::abs(ref));
+        double rel_n = std::abs(naive - ref) / std::max(1.0, std::abs(ref));
         if (rel > max_rel) max_rel = rel;
+        if (rel_n > max_rel_naive) max_rel_naive = rel_n;
     }
-    bool ok_asym = (max_rel <= 1e-10);
+    bool ok_asym = (max_rel <= 1e-13);
     std::cout << (ok_asym ? "[PASS] " : "[FAIL] ")
               << std::left << std::setw(24) << "log_binom asym (k<<n)"
-              << " | max_rel_err=" << std::scientific << std::setprecision(3) << max_rel << " (limit=1.000e-10)\n";
+              << " | max_rel_err=" << std::scientific << std::setprecision(3) << max_rel
+              << " (limit=1.000e-13, naive_double_err=" << max_rel_naive << ")\n";
     if (!ok_asym) ++fails;
 
     // 3. Edge cases & mixed lanes
@@ -170,6 +177,32 @@ int check_log_beta() {
               << std::left << std::setw(24) << "log_beta [101,2000]"
               << " | max_rel_err=" << std::scientific << std::setprecision(3) << max_rel << " (limit=2.000e-14)\n";
     if (!ok) ++fails;
+
+    // Asymmetric log_beta: a in [15, 100], b in [1e5, 1e6]
+    for (std::size_t i = 0; i < N; ++i) {
+        double t = static_cast<double>(i) / static_cast<double>(N - 1);
+        as[i] = 15.0 + 85.0 * std::fmod(t * 19.0, 1.0);
+        bs[i] = 100000.0 + 900000.0 * t;
+    }
+    jiju::log_beta_batch_avx2(as.data(), bs.data(), out.data(), N);
+    max_rel = 0.0;
+    double max_rel_naive = 0.0;
+    for (std::size_t i = 0; i < N; ++i) {
+        long double al = static_cast<long double>(as[i]);
+        long double bl = static_cast<long double>(bs[i]);
+        double ref = static_cast<double>(std::lgammal(al) + std::lgammal(bl) - std::lgammal(al + bl));
+        double naive = std::lgamma(as[i]) + std::lgamma(bs[i]) - std::lgamma(as[i] + bs[i]);
+        double rel = std::abs(out[i] - ref) / std::max(1.0, std::abs(ref));
+        double rel_n = std::abs(naive - ref) / std::max(1.0, std::abs(ref));
+        if (rel > max_rel) max_rel = rel;
+        if (rel_n > max_rel_naive) max_rel_naive = rel_n;
+    }
+    bool ok_asym = (max_rel <= 1e-13);
+    std::cout << (ok_asym ? "[PASS] " : "[FAIL] ")
+              << std::left << std::setw(24) << "log_beta asym (a<<b)"
+              << " | max_rel_err=" << std::scientific << std::setprecision(3) << max_rel
+              << " (limit=1.000e-13, naive_double_err=" << max_rel_naive << ")\n";
+    if (!ok_asym) ++fails;
 
     // Small values < 11 and invalid <= 0
     std::vector<double> ea = {0.5, 2.0, 10.5, 11.0, 0.0, -1.0};
