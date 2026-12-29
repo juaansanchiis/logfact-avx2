@@ -13,24 +13,29 @@ Measured on Intel Core i7-14700HX (Windows 11, MSYS2 UCRT64 `g++ 16.2.0`, `-O3 -
 ```text
 lib/
   logfact_avx2.hpp              # Header-only: ln(n!), log_binom, log_beta, log_poisson, log_hypergeom, log_negbinom, log_betabinom
-  special_avx2.hpp              # Header-only: digamma, erfcx, log_ndtr (overflow/underflow-free AVX2)
-tests/
-  test_logfact_avx2.cpp         # Regression suite vs std::lgamma & long double (15/15 PASS)
-  test_special_avx2.cpp         # Regression suite for digamma, erfcx, log_ndtr (6/6 PASS)
+  special_avx2.hpp              # Header-only: digamma, erfcx, log_ndtr, log_ndtri (overflow/underflow-free AVX2)
 src/
+  jiju_capi.cpp                 # C ABI shared library bridge (build/libjiju_avx2.dll)
   bench_logfact_suite.cpp       # Branch A benchmark suite
   bench_stat_primitives.cpp     # log_binom / log_poisson_pmf / log_beta (L1 -> DRAM)
   bench_linea1_discrete.cpp     # log_hypergeom / log_negbinom / log_betabinom (L1 -> DRAM)
-  bench_linea2_special.cpp      # digamma / erfcx / log_ndtr vs Boost.Math & std::erfc
+  bench_linea2_special.cpp      # digamma / erfcx / log_ndtr / log_ndtri vs Boost.Math & std::erfc
   exp_frontier_batch_cache.cpp  # L1 -> L2 -> L3 -> DRAM & batch-size frontier benchmark
+python/
+  jiju_avx2.py                  # Zero-copy NumPy ctypes wrapper
+  bench_vs_scipy.py             # Direct benchmark vs SciPy 1.15.3 (N = 100,000)
+tests/
+  test_logfact_avx2.cpp         # Regression suite vs std::lgamma & long double (15/15 PASS)
+  test_special_avx2.cpp         # Regression suite for digamma, erfcx, log_ndtr, log_ndtri (9/9 PASS)
 benchmarks/
+  python_vs_scipy.csv           # Direct Python benchmark vs SciPy 1.15.3
   rama_a_logfact.csv            # Branch A results
   stat_primitives_avx2.csv      # log_binom / log_beta / log_poisson_pmf
   linea1_discrete_avx2.csv      # log_hypergeom / log_negbinom / log_betabinom
-  linea2_special_avx2.csv       # digamma / erfcx / log_ndtr
+  linea2_special_avx2.csv       # digamma / erfcx / log_ndtr / log_ndtri
   exp_frontier_batch_cache.csv  # L1 -> DRAM sweep results
   test_logfact_avx2.txt         # Regression log (15/15 PASS)
-  test_special_avx2.txt         # Regression log (6/6 PASS)
+  test_special_avx2.txt         # Regression log (9/9 PASS)
   RESUMEN_DECISION.md           # Keep vs. archive engineering summary
 archive/                        # Archived/cut experiments (Wilson/MPFR, sieves, non-MR traps, Estrin cut)
 ```
@@ -171,7 +176,35 @@ Data from `benchmarks/linea2_special_avx2.csv` (P-core 0 pinned, $N = 4096$):
 | `erfcx` | `[4, 25]` | 23.65 (`exp*erfc`) | **2.09** | **11.31x** | `5.90e-14` | Asymptotic $s = 16/x^2$ |
 | `erfcx` | `[30, 1000]` | 115.52 (Laplace CF) | **1.86** | **62.17x** | `2.18e-15` | Naive `exp*erfc` gives **4096/4096 NaN** |
 | `log_ndtr` | `[-35, 0]` | 23.44 (`log(0.5*erfc)`) | **4.18** | **5.60x** | `3.33e-15` | Uses $-\tfrac{x^2}{2}-\ln 2+\ln\operatorname{erfcx}(-x/\sqrt{2})$ |
-| `log_ndtr` | `[-500, -40]` | 23.44 | **4.18** | **5.61x** | **`2.22e-16`** | Naive `log(0.5*erfc)` gives **4096/4096 `-inf`** |
+| `log_ndtr` | `[-500, -40]` | 20.84 | **3.42** | **6.10x** | **`2.22e-16`** | Naive `log(0.5*erfc)` gives **4096/4096 `-inf`** |
+| `log_ndtri` | `[-500, -2]` | 16.05 (`boost::erfc_inv`) | **8.15** | **1.97x** | `2.42e-15` | Cubic Halley in log-prob space |
+| `log_ndtri` | `[-1e6, -800]` | 16.05 | **7.81** | **2.06x** | **`4.30e-16`** | `exp(y) == 0` for **4096/4096**; works down to $y = -10^{12}$ |
+
+---
+
+## Python Zero-Copy Wrapper vs. SciPy 1.15.3 (`N = 100,000`)
+
+Build standalone shared library and run benchmark:
+```bash
+g++ -O3 -march=native -std=c++20 -shared -static src/jiju_capi.cpp -o build/libjiju_avx2.dll
+python python/bench_vs_scipy.py
+```
+
+Data from `benchmarks/python_vs_scipy.csv` (end-to-end Python→C→Python, NumPy `float64`):
+
+| Function | SciPy 1.15.3 (ns/op) | `jiju_avx2` (ns/op) | Speedup | Notes |
+|---|---:|---:|---:|---|
+| `hypergeom.logpmf` | 586.92 | **8.18** | **71.77x** | Fused + cancellation-free |
+| `betabinom.logpmf` | 269.86 | **9.47** | **28.49x** | Fused + cancellation-free |
+| `poisson.logpmf` | 60.88 | **2.19** | **27.84x** | Cancellation-free around mode |
+| `gammaln(n+1)` | 23.94 | **1.02** | **23.46x** | `5.74e-16` max rel diff |
+| `betaln` | 78.22 | **3.76** | **20.79x** | `1.29e-14` max rel diff |
+| `digamma` | 34.73 | **1.83** | **18.93x** | `2.82e-16` max rel diff |
+| `log_binom` (asym) | 82.10 | **7.60** | **10.80x** | vs `3x special.gammaln` |
+| `log_ndtri` `[-500, -2]` | 56.42 | **8.61** | **6.55x** | vs `ndtri(exp(y))` |
+| `log_ndtri` `[-1e6, -800]` | 9.63 (`-inf`) | **7.94** | — | SciPy gives **`-inf` on 100,000/100,000** |
+| `log_ndtr` `[-500, -40]` | 27.64 | **4.67** | **5.92x** | `4.74e-16` max rel diff |
+| `erfcx` `[4, 1k]` | **2.67** | 2.95 | **0.91x** | SciPy's asymptotic `erfcx` is ~9% faster here |
 
 ---
 

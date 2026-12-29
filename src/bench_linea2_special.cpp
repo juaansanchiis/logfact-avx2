@@ -149,6 +149,32 @@ int main() {
     rows.push_back({"log_ndtr", "[-500, -40]", t_ref, t_avx, t_ref / t_avx, max_rel,
                     "no underflow (naive -inf=" + std::to_string(naive_infs) + "/" + std::to_string(N) + ")"});
 
+    // 7. log_ndtri(y) in [-500, -2] vs -sqrt(2) * boost::math::erfc_inv(2 * exp(y))
+    constexpr double kSqrt2 = 1.41421356237309504880168872420969808;
+    for (std::size_t i = 0; i < N; ++i) xs[i] = -500.0 + 498.0 * (static_cast<double>(i) / (N - 1));
+    t_ref = bench_ns(N, REPS, out_ref.data(), [&]() {
+        for (std::size_t i = 0; i < N; ++i) out_ref[i] = -kSqrt2 * boost::math::erfc_inv(2.0 * std::exp(xs[i]));
+    });
+    t_avx = bench_ns(N, REPS, out_avx.data(), [&]() {
+        jiju::log_ndtri_batch_avx2(xs.data(), out_avx.data(), N);
+    });
+    max_rel = 0.0;
+    for (std::size_t i = 0; i < N; ++i)
+        max_rel = std::max(max_rel, std::abs(out_avx[i] - out_ref[i]) / std::abs(out_ref[i]));
+    rows.push_back({"log_ndtri", "[-500, -2]", t_ref, t_avx, t_ref / t_avx, max_rel, "vs boost::math::erfc_inv(2*exp(y))"});
+
+    // 8. log_ndtri(y) extreme tail [-1e6, -800] (exp(y) underflows to 0.0 for all 4096 points!)
+    for (std::size_t i = 0; i < N; ++i) xs[i] = -800.0 * std::pow(1250.0, static_cast<double>(i) / (N - 1));
+    t_avx = bench_ns(N, REPS, out_avx.data(), [&]() {
+        jiju::log_ndtri_batch_avx2(xs.data(), out_avx.data(), N);
+    });
+    std::vector<double> back(N);
+    jiju::log_ndtr_batch_avx2(out_avx.data(), back.data(), N);
+    max_rel = 0.0;
+    for (std::size_t i = 0; i < N; ++i)
+        max_rel = std::max(max_rel, std::abs(back[i] - xs[i]) / std::abs(xs[i]));
+    rows.push_back({"log_ndtri", "[-1e6, -800]", t_ref, t_avx, t_ref / t_avx, max_rel, "no underflow (exp(y)==0 for 4096/4096!)"});
+
     std::ofstream csv("benchmarks/linea2_special_avx2.csv");
     csv << "function,range,ref_ns,avx2_ns,speedup,max_rel_err,note\n";
 

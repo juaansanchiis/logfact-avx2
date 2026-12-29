@@ -165,6 +165,51 @@ inline const ErfcxTables& erfcx_tables() {
     return std::log1p(-0.5 * std::exp(-0.5 * x * x) * erfcx_scalar(z));
 }
 
+// ============================================================================
+// 4. log_ndtri(y) = Phi^{-1}(exp(y)) for y in (-inf, 0)
+// ============================================================================
+// Computes the inverse normal CDF directly in log-probability space, avoiding
+// underflow down to y = -1e12 (p = exp(-1e12), where double p underflows at -745).
+// Uses asymptotic initial guess + 2 cubic Halley steps reusing erfcx_scalar/avx2.
+[[gnu::always_inline]] inline double log_ndtri_scalar(double y) noexcept {
+    if (y >= 0.0) return (y == 0.0) ? std::numeric_limits<double>::infinity() : std::numeric_limits<double>::quiet_NaN();
+    if (!std::isfinite(y)) return -std::numeric_limits<double>::infinity();
+
+    // Right half: -ln(2) < y < 0  =>  x > 0 via symmetry Phi(-x) = -expm1(y)
+    double sign = 1.0;
+    if (y > -kLn2) {
+        sign = -1.0;
+        y = std::log(-std::expm1(y));
+    }
+
+    constexpr double kInvSqrt2   = 0.70710678118654752440084436210484904;
+    constexpr double kSqrtPiOver2 = 1.25331413731550025120788264240552263;
+    constexpr double kLog2Pi     = 1.83787706640934548356065947281123528;
+
+    // Initial guess x <= 0
+    double x;
+    if (y > -2.0) {
+        x = kSqrtPiOver2 * (y + kLn2); // Taylor at x = 0
+    } else {
+        const double L = -2.0 * y - kLog2Pi;
+        const double s = L - std::log(L);
+        x = -std::sqrt(s > 0.25 ? s : 0.25);
+    }
+
+    // 3 cubic Halley iterations -> machine precision (< 1e-15) across full (-inf, 0)
+    for (int it = 0; it < 3; ++it) {
+        const double z   = -x * kInvSqrt2;
+        const double e   = erfcx_scalar(z);
+        const double fx  = -0.5 * x * x - kLn2 + std::log(e) - y;
+        const double inv_fp = kSqrtPiOver2 * e; // 1 / f'(x) = sqrt(pi/2) * erfcx(-x/sqrt(2))
+        const double fp  = 1.0 / inv_fp;
+        const double u   = fx * inv_fp;
+        const double den = 1.0 + 0.5 * u * (x + fp);
+        x -= u / den;
+    }
+    return sign * x;
+}
+
 #if defined(__AVX2__) && defined(__FMA__)
 
 inline void digamma_batch_avx2(const double* __restrict xs,
@@ -295,6 +340,58 @@ inline void log_ndtr_batch_avx2(const double* __restrict xs,
     for (; i < n_elem; ++i) out[i] = log_ndtr_scalar(xs[i]);
 }
 
+// Fast AVX2 log_ndtri(y) = Phi^{-1}(exp(y)).
+// Fast path: y <= -2.0 (tail p <= 0.135 down to p = exp(-1e12), 100% vectorized, 2 Halley steps).
+// Lanes with y > -2.0 fall back cleanly to log_ndtri_scalar (which also handles (-ln2, 0)).
+inline void log_ndtri_batch_avx2(const double* __restrict ys,
+                                 double* __restrict out,
+                                 std::size_t n_elem) noexcept {
+    const auto& tbl = detail::erfcx_tables();
+    const __m256d vm2    = _mm256_set1_pd(-2.0);
+    const __m256d vmh    = _mm256_set1_pd(-0.5);
+    const __m256d vhalf  = _mm256_set1_pd(0.5);
+    const __m256d vone   = _mm256_set1_pd(1.0);
+    const __m256d v025   = _mm256_set1_pd(0.25);
+    const __m256d vmis2  = _mm256_set1_pd(-0.70710678118654752440084436210484904);
+    const __m256d vmln2  = _mm256_set1_pd(-kLn2);
+    const __m256d vsp2   = _mm256_set1_pd(1.25331413731550025120788264240552263); // sqrt(pi/2)
+    const __m256d vml2pi = _mm256_set1_pd(-1.83787706640934548356065947281123528); // -ln(2*pi)
+
+    std::size_t i = 0;
+    for (; i + 4 <= n_elem; i += 4) {
+        const __m256d vy = _mm256_loadu_pd(ys + i);
+        if (__builtin_expect(_mm256_movemask_pd(_mm256_cmp_pd(vy, vm2, _CMP_GT_OQ)) != 0, 0)) {
+            for (std::size_t lane = 0; lane < 4; ++lane) out[i + lane] = log_ndtri_scalar(ys[i + lane]);
+            continue;
+        }
+        const __m256d vL    = _mm256_fmadd_pd(vm2, vy, vml2pi);
+        const __m256d vlogL = detail::fast_log_avx2(vL);
+        const bool fast1    = (_mm256_movemask_pd(_mm256_cmp_pd(vy, _mm256_set1_pd(-50.0), _CMP_LE_OQ)) == 0xF);
+        __m256d vs;
+        if (fast1) {
+            vs = _mm256_add_pd(_mm256_sub_pd(vL, vlogL), _mm256_div_pd(_mm256_add_pd(vlogL, vm2), vL));
+        } else {
+            vs = _mm256_max_pd(v025, _mm256_sub_pd(vL, vlogL));
+        }
+        __m256d vx = _mm256_sub_pd(_mm256_setzero_pd(), _mm256_sqrt_pd(vs));
+
+        const int n_steps = fast1 ? 1 : 2;
+        for (int it = 0; it < n_steps; ++it) {
+            const __m256d vz     = _mm256_mul_pd(vx, vmis2); // -x / sqrt(2) > 0
+            const __m256d ve     = detail::erfcx_nonneg_avx2(vz, tbl);
+            const __m256d vlog_e = detail::fast_log_avx2(ve);
+            const __m256d vfx    = _mm256_sub_pd(_mm256_fmadd_pd(vmh, _mm256_mul_pd(vx, vx), _mm256_add_pd(vmln2, vlog_e)), vy);
+            const __m256d vinvfp = _mm256_mul_pd(vsp2, ve);
+            const __m256d vfp    = _mm256_div_pd(vone, vinvfp);
+            const __m256d vu     = _mm256_mul_pd(vfx, vinvfp);
+            const __m256d vden   = _mm256_fmadd_pd(_mm256_mul_pd(vhalf, vu), _mm256_add_pd(vx, vfp), vone);
+            vx = _mm256_sub_pd(vx, _mm256_div_pd(vu, vden));
+        }
+        _mm256_storeu_pd(out + i, vx);
+    }
+    for (; i < n_elem; ++i) out[i] = log_ndtri_scalar(ys[i]);
+}
+
 #else
 
 inline void digamma_batch_avx2(const double* __restrict xs, double* __restrict out, std::size_t n_elem) noexcept {
@@ -305,6 +402,9 @@ inline void erfcx_batch_avx2(const double* __restrict xs, double* __restrict out
 }
 inline void log_ndtr_batch_avx2(const double* __restrict xs, double* __restrict out, std::size_t n_elem) noexcept {
     for (std::size_t i = 0; i < n_elem; ++i) out[i] = log_ndtr_scalar(xs[i]);
+}
+inline void log_ndtri_batch_avx2(const double* __restrict ys, double* __restrict out, std::size_t n_elem) noexcept {
+    for (std::size_t i = 0; i < n_elem; ++i) out[i] = log_ndtri_scalar(ys[i]);
 }
 
 #endif

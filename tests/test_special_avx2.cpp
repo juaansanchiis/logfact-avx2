@@ -128,6 +128,60 @@ int check_log_ndtr() {
     return fails;
 }
 
+int check_log_ndtri() {
+    int fails = 0;
+    const std::size_t N = 4096;
+    std::vector<double> ys(N), xs(N), back(N);
+
+    // 1. Moderate & extreme left tail: y in [-1e6, -2.0] (log-spaced)
+    for (std::size_t i = 0; i < N; ++i) {
+        double t = static_cast<double>(i) / (N - 1);
+        ys[i] = -2.0 * std::pow(5e5, t); // -2.0 down to -1e6 (p = exp(-1e6)!)
+    }
+    jiju::log_ndtri_batch_avx2(ys.data(), xs.data(), N);
+    jiju::log_ndtr_batch_avx2(xs.data(), back.data(), N);
+    double max_rel = 0.0;
+    for (std::size_t i = 0; i < N; ++i) {
+        if (!std::isfinite(xs[i])) ++fails;
+        double rel = std::abs(back[i] - ys[i]) / std::abs(ys[i]);
+        if (rel > max_rel) max_rel = rel;
+    }
+    bool ok1 = (fails == 0) && (max_rel <= 1e-14);
+    std::cout << (ok1 ? "[PASS] " : "[FAIL] ")
+              << std::left << std::setw(26) << "log_ndtri [-1e6, -2]"
+              << " | max_rel_err=" << std::scientific << std::setprecision(3) << max_rel << " (limit=1.000e-14)\n";
+    if (!ok1) ++fails;
+
+    // 2. Near-zero & right half: y in [-2.0, -1e-12]
+    for (std::size_t i = 0; i < N; ++i) {
+        double t = static_cast<double>(i) / (N - 1);
+        ys[i] = -2.0 * std::pow(5e-13, t); // -2.0 up to -1e-12
+    }
+    jiju::log_ndtri_batch_avx2(ys.data(), xs.data(), N);
+    jiju::log_ndtr_batch_avx2(xs.data(), back.data(), N);
+    max_rel = 0.0;
+    for (std::size_t i = 0; i < N; ++i) {
+        double rel = std::abs(back[i] - ys[i]) / std::abs(ys[i]);
+        if (rel > max_rel) max_rel = rel;
+    }
+    bool ok2 = (max_rel <= 1e-12);
+    std::cout << (ok2 ? "[PASS] " : "[FAIL] ")
+              << std::left << std::setw(26) << "log_ndtri [-2, -1e-12]"
+              << " | max_rel_err=" << std::scientific << std::setprecision(3) << max_rel << " (limit=1.000e-12)\n";
+    if (!ok2) ++fails;
+
+    // 3. Ultra-extreme y = -1e12 (p = exp(-1e12))
+    double x_ext = jiju::log_ndtri_scalar(-1e12);
+    double y_back = jiju::log_ndtr_scalar(x_ext);
+    double rel_ext = std::abs(y_back - (-1e12)) / 1e12;
+    bool ok3 = std::isfinite(x_ext) && (rel_ext <= 1e-14);
+    std::cout << (ok3 ? "[PASS] " : "[FAIL] ")
+              << std::left << std::setw(26) << "log_ndtri y=-1e12"
+              << " | max_rel_err=" << std::scientific << std::setprecision(3) << rel_ext << " (x=" << std::fixed << std::setprecision(4) << x_ext << ")\n";
+    if (!ok3) ++fails;
+    return fails;
+}
+
 } // namespace
 
 int main() {
@@ -135,6 +189,7 @@ int main() {
     fails += check_digamma();
     fails += check_erfcx();
     fails += check_log_ndtr();
+    fails += check_log_ndtri();
     if (fails == 0) {
         std::cout << "ALL SPECIAL AVX2 TESTS PASSED.\n";
         return 0;

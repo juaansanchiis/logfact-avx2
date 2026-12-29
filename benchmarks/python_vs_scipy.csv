@@ -1,0 +1,12 @@
+function,scipy_ns,jiju_avx2_ns,speedup,max_rel_diff,note
+"logfact [1k,2k]",23.935,1.020,23.46,5.744e-16,
+log_binom asym,82.105,7.604,10.80,2.517e-11,vs 3x special.gammaln
+"log_beta [101,2k]",78.224,3.762,20.79,1.294e-14,
+poisson.logpmf,60.881,2.187,27.84,8.452e-13,
+hypergeom.logpmf,586.925,8.178,71.77,4.467e-11,
+betabinom.logpmf,269.861,9.474,28.49,1.980e-11,
+"digamma [10,1k]",34.728,1.834,18.93,2.820e-16,
+"erfcx [4,1k]",2.667,2.945,0.91,5.829e-16,
+"log_ndtr [-500,-40]",27.636,4.669,5.92,4.736e-16,
+"log_ndtri [-500,-2]",56.418,8.612,6.55,2.419e-15,
+"log_ndtri [-1e6,-800]",9.631,7.939,1.21,0.000e+00,scipy -inf=100000/100000
