@@ -1,8 +1,10 @@
 # logfact-avx2 (Jiju Lab)
 
-Header-only C++20 library for fast batch evaluation of $\ln(n!) = \ln\Gamma(n + 1)$ in IEEE-754 `double` using AVX2/FMA and a centered 3-term Stirling expansion at $x = n + 0.5$, with exact fallback to `std::lgamma` for $n < 10$.
+Header-only C++20 library for fast batch evaluation of $\ln(n!) = \ln\Gamma(n + 1)$ and fused combinatorial/statistical primitives (`log_binom`, `log_poisson_pmf`, `log_beta`) in IEEE-754 `double` using AVX2/FMA and a centered 3-term Stirling expansion at $x = n + 0.5$, with exact fallback to `std::lgamma` for small arguments.
 
-Measured on Intel Core i7-14700HX (Windows 11, MSYS2 UCRT64 `g++ 16.2.0`, `-O3 -march=native -std=c++20`): **4.4x–5.4x faster than `std::lgamma`** from batch size $N = 4$ up to $64\text{ MiB}$ (DRAM), with machine precision (`max_rel_err < 5e-16` for $n \ge 100$).
+Measured on Intel Core i7-14700HX (Windows 11, MSYS2 UCRT64 `g++ 16.2.0`, `-O3 -march=native -std=c++20`):
+- **`logfact_stirling3_batch_avx2`**: **4.4x–5.4x** faster than `std::lgamma` from $N = 4$ up to $64\text{ MiB}$ (DRAM), `max_rel_err < 5e-16` for $n \ge 100$.
+- **Fused primitives (`log_binom`, `log_beta`, `log_poisson_pmf`)**: **3.9x–6.9x** faster than `std::lgamma` even in DRAM (`48 MiB`), with **zero intermediate array writes** and a cancellation-free Poisson formulation that is **11.5x more accurate** than naive `k*std::log(lambda) - lambda - std::lgamma(k+1)` around the mode ($\lambda \approx k$).
 
 ---
 
@@ -15,11 +17,13 @@ tests/
   test_logfact_avx2.cpp         # Regression suite vs std::lgamma
 src/
   bench_logfact_suite.cpp       # Branch A benchmark suite (all methods & ranges)
+  bench_stat_primitives.cpp     # Fused log_binom / log_poisson_pmf / log_beta benchmark (L1 -> DRAM)
   exp_frontier_batch_cache.cpp  # L1 -> L2 -> L3 -> DRAM & batch-size frontier benchmark
 benchmarks/
   rama_a_logfact.csv            # Full Branch A results
+  stat_primitives_avx2.csv      # Fused statistical primitives benchmark (L1/L2, L3, DRAM)
   exp_frontier_batch_cache.csv  # L1 -> DRAM sweep results
-  test_logfact_avx2.txt         # Regression test log
+  test_logfact_avx2.txt         # Regression test log (14/14 PASS)
   RESUMEN_DECISION.md           # Keep vs. archive engineering summary
 archive/                        # Archived experiments (Wilson/MPFR, sieves, non-MR traps)
 ```
@@ -62,6 +66,11 @@ std::vector<double> out(xs.size());
 // Batch AVX2/FMA (falls back to std::lgamma on any lane with x < 10.0)
 jiju::logfact_stirling3_batch_avx2(xs.data(), out.data(), xs.size());
 
+// Fused statistical / combinatorial primitives (single pass, zero intermediate buffers)
+jiju::log_binom_batch_avx2(ns.data(), ks.data(), out.data(), n_elem);
+jiju::log_poisson_pmf_batch_avx2(ks.data(), lambdas.data(), out.data(), n_elem);
+jiju::log_beta_batch_avx2(as.data(), bs.data(), out.data(), n_elem);
+
 // Single value
 double y = jiju::logfact_stirling3_scalar(1500.0);
 ```
@@ -102,6 +111,24 @@ Data from `benchmarks/exp_frontier_batch_cache.csv` (`[1000, 2000]`, single thre
 
 1. **Batch-size onset:** `Stirling3_AVX2` already beats `std::lgamma` at $N=1$ via scalar Stirling (`1.45x`), jumps to **`4.43x`** at $N=4$ (one 256-bit YMM register), and saturates at **`4.91x`** by $N=8$.
 2. **DRAM bandwidth wall:** Inside L1/L2/L3, a fixed-band degree-14 Horner polynomial (`Poly14_AVX2`) avoids `log(x)` and runs `2.3x–2.7x` faster than `Stirling3_AVX2`. Once arrays exceed the 33 MiB L3 cache (`64 MiB` R+W), `Poly14_AVX2` slows down by **+46%** (`0.516 → 0.754 ns/op`, hitting the ~21.2 GB/s single-core DDR5 streaming ceiling), while `Stirling3_AVX2` stays flat at **`1.351 ns/op`** (`4.71x` over `std::lgamma`, compute-bound at 11.8 GB/s). Because `Poly14_AVX2` also breaks down on wide bands (10x range → `4.35e-7` rel error), **`Stirling3_AVX2` is the only practical general-purpose kernel**.
+
+---
+
+## Fused Statistical Primitives (`L1/L2` → `L3` → `DRAM`)
+
+Data from `benchmarks/stat_primitives_avx2.csv` (single core, 3 arrays = 24 B/op):
+
+| Primitive | Regime | R+W MiB | `std::lgamma` (ns/op) | `AVX2 fused` (ns/op) | Speedup | `max_rel_err` |
+|---|---|---:|---:|---:|---:|---:|
+| `log_binom(n, k)` | L1/L2 (4K) | 0.09 | 17.211 | **2.912** | **5.91x** | `5.46e-15` |
+| `log_binom(n, k)` | L3 (262K) | 6.00 | 18.559 | **2.752** | **6.75x** | `8.27e-15` |
+| `log_binom(n, k)` | **DRAM (2.1M)** | **48.00** | 19.364 | **2.797** | **6.92x** | `8.32e-15` |
+| `log_beta(a, b)` | L1/L2 (4K) | 0.09 | 16.091 | **2.774** | **5.80x** | `1.34e-14` |
+| `log_beta(a, b)` | **DRAM (2.1M)** | **48.00** | 20.374 | **3.580** | **5.69x** | `1.87e-14` |
+| `log_poisson_pmf(k, λ)` | L1/L2 (4K) | 0.09 | 8.466 | **2.152** | **3.93x** | `6.89e-14`* |
+| `log_poisson_pmf(k, λ)` | **DRAM (2.1M)** | **48.00** | 9.165 | **2.086** | **4.39x** | `6.89e-14`* |
+
+*\*For `log_poisson_pmf` around the mode ($\lambda \approx k$), naive `k*std::log(lambda) - lambda - std::lgamma(k+1)` suffers catastrophic cancellation (`7.92e-13` error vs. `long double`). Rewriting with $x = k + 0.5$ as $k\ln(\lambda/x) + (x-\lambda) - \tfrac{1}{2}\ln x - \tfrac{1}{2}\ln(2\pi) - \text{corr}(x)$ cuts error to **`6.89e-14`** (11.5x more accurate than the naive `double` baseline) while reusing `1/x` from Stirling at zero extra division cost.*
 
 ---
 
