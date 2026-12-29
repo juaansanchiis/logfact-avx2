@@ -12,6 +12,11 @@ build/
 *.a
 *.lib
 
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
 # IDE / OS junk
 .vscode/
 .idea/
